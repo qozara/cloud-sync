@@ -1,6 +1,6 @@
 {
   "name": "@qozara/cloud-sync-google",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Google Drive and Google Sheets cloud synchronization drivers and provider for @qozara/cloud-sync.",
   "publishConfig": {
     "access": "public"
@@ -29,7 +29,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@qozara/cloud-sync": "^2.0.0"
+    "@qozara/cloud-sync": "^2.0.2"
   },
   "license": "MIT"
 }
