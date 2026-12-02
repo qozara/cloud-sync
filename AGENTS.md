@@ -11,7 +11,7 @@ This document defines operational guidelines, architectural boundaries, and veri
    - `packages/google` (`@qozara/cloud-sync-google`) implements `BlobStorageDriver`, `TabularStorageDriver`, and `ITabularContainerDriver` against `@qozara/cloud-sync`.
 
 2. **Security-First & Zero-Vulnerability Policy**:
-   - Run `npm audit --audit-level=high`, `gitleaks`, and `semgrep` (via `verify-gates.sh`) before committing or pushing.
+   - Run `npm audit --audit-level=high` before committing or pushing. If optional maintainer SDLC tooling (`gitleaks`, `semgrep`, or `verify-gates.sh`) is installed, run it as well.
    - Never stage `.env` files, OAuth tokens, or `.sqlite`/`.ndjson`/`.db` fixtures.
 
 3. **Test-Driven Development (`Red -> Green -> Refactor`)**:
@@ -26,14 +26,15 @@ This document defines operational guidelines, architectural boundaries, and veri
 ## Verification Command Registry
 
 ```bash
-# Deterministic SDLC quality gates
-~/.config/agent-harness/core/scripts/verify-gates.sh "$(pwd)"
-
-# Typecheck, lint, tests, and build
+# Standard baseline verification (required for all contributors)
 npm run check
 npm run lint
 npm test
 npm run build
+npm audit --audit-level=high
+
+# Optional maintainer SDLC quality gates (if qozara/agent-harness is installed)
+# ~/.config/agent-harness/core/scripts/verify-gates.sh "$(pwd)"
 ```
 
 ---
