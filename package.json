@@ -6,6 +6,10 @@
   "workspaces": [
     "packages/*"
   ],
+  "engines": {
+    "node": ">=22.0.0",
+    "npm": ">=10.0.0"
+  },
   "scripts": {
     "build": "npm run build -w @qozara/cloud-sync && npm run build -w @qozara/cloud-sync-google",
     "test": "vitest run",
