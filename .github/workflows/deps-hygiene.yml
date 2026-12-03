@@ -1,0 +1,299 @@
+name: Dependency Hygiene
+
+permissions:
+  contents: write
+  pull-requests: write
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      force_checks:
+        description: 'Run full test and build verification even if no dependencies changed'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  deps-hygiene:
+    name: Non-Breaking Dependency & Audit Hygiene
+    if: github.event_name != 'schedule' || vars.ENABLE_DEPS_HYGIENE_SCHEDULE == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install baseline dependencies
+        run: npm ci
+
+      - name: Prepare rolling maintenance branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B chore/deps-hygiene
+
+      - name: Apply non-breaking dependency updates
+        id: update
+        run: |
+          npm outdated --workspaces --include-workspace-root --json > /tmp/outdated.json || true
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const repoDir = process.cwd();
+          const readJson = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
+          const parseSemver = (v) => {
+            if (typeof v !== 'string') return null;
+            const m = v.trim().replace(/^[~^>=<\s]+/, '').match(/^(\d+)\.(\d+)\.(\d+)/);
+            return m ? { major: +m[1], minor: +m[2], patch: +m[3], raw: `${m[1]}.${m[2]}.${m[3]}` } : null;
+          };
+          const cmp = (a, b) => (a.major - b.major) || (a.minor - b.minor) || (a.patch - b.patch);
+          const isNonBreaking = (spec, curVer, candVer, hasPeer) => {
+            if (!spec || /^(\*|workspace:|file:|link:|git\+|https?:)/.test(spec)) return false;
+            const cur = parseSemver(curVer || spec);
+            const cand = parseSemver(candVer);
+            if (!cur || !cand || cmp(cand, cur) <= 0) return false;
+            if (hasPeer && cand.major > cur.major) return false;
+            return cur.major === 0 ? (cand.major === 0 && cand.minor === cur.minor) : cand.major === cur.major;
+          };
+
+          const rootPath = path.join(repoDir, 'package.json');
+          const rootPkg = readJson(rootPath);
+          const patterns = Array.isArray(rootPkg.workspaces) ? rootPkg.workspaces : [];
+          const manifestPaths = [rootPath];
+          const seen = new Set(manifestPaths);
+
+          for (const pat of patterns) {
+            if (typeof pat !== 'string' || pat.startsWith('!')) continue;
+            const clean = pat.replace(/\/+$/, '');
+            if (clean.endsWith('/*')) {
+              const base = path.join(repoDir, clean.slice(0, -2));
+              if (!fs.existsSync(base)) continue;
+              for (const e of fs.readdirSync(base, { withFileTypes: true })) {
+                if (!e.isDirectory() || e.name.startsWith('.')) continue;
+                const p = path.join(base, e.name, 'package.json');
+                if (fs.existsSync(p) && !seen.has(p)) { seen.add(p); manifestPaths.push(p); }
+              }
+            } else {
+              const p = path.join(repoDir, clean, 'package.json');
+              if (fs.existsSync(p) && !seen.has(p)) { seen.add(p); manifestPaths.push(p); }
+            }
+          }
+
+          const manifests = manifestPaths.map((p) => ({ path: p, raw: fs.readFileSync(p, 'utf8'), data: readJson(p) }));
+          const peerDeps = new Set();
+          for (const m of manifests) {
+            for (const dep of Object.keys(m.data.peerDependencies || {})) peerDeps.add(dep);
+          }
+
+          const rawOutdated = JSON.parse(fs.readFileSync('/tmp/outdated.json', 'utf8') || '{}');
+          const outdatedMap = new Map();
+          for (const [k, v] of Object.entries(rawOutdated)) {
+            outdatedMap.set(k, Array.isArray(v) ? v : [v]);
+          }
+
+          const updated = new Map();
+          let changedCount = 0;
+          for (const m of manifests) {
+            for (const sec of ['dependencies', 'devDependencies']) {
+              const deps = m.data[sec];
+              if (!deps) continue;
+              for (const [name, spec] of Object.entries(deps)) {
+                const items = outdatedMap.get(name);
+                if (!items) continue;
+                let best = null;
+                for (const item of items) {
+                  for (const field of ['latest', 'wanted']) {
+                    if (isNonBreaking(spec, item.current || spec, item[field], peerDeps.has(name))) {
+                      const p = parseSemver(item[field]);
+                      if (!best || cmp(p, best) > 0) best = p;
+                    }
+                  }
+                }
+                if (best) {
+                  const next = spec.startsWith('~') ? `~${best.raw}` : `^${best.raw}`;
+                  if (next !== spec) {
+                    deps[name] = next;
+                    updated.set(name, best.raw);
+                    changedCount += 1;
+                  }
+                }
+              }
+            }
+          }
+
+          if (updated.has('vitest')) {
+            for (const comp of ['@vitest/mocker', '@vitest/coverage-v8', '@vitest/ui']) {
+              if (!updated.has(comp)) updated.set(comp, updated.get('vitest'));
+            }
+          }
+          const syncOverrides = (obj) => {
+            if (!obj || typeof obj !== 'object') return;
+            for (const [k, v] of Object.entries(obj)) {
+              if (v && typeof v === 'object' && !Array.isArray(v)) syncOverrides(v);
+              else if (typeof v === 'string' && updated.has(k)) {
+                const c = parseSemver(v), n = parseSemver(updated.get(k));
+                if (c && n && c.major === n.major && cmp(n, c) > 0) {
+                  const pfx = v.startsWith('^') ? '^' : v.startsWith('~') ? '~' : '';
+                  if (`${pfx}${n.raw}` !== v) { obj[k] = `${pfx}${n.raw}`; changedCount += 1; }
+                }
+              }
+            }
+          };
+          if (manifests[0]?.data?.overrides) syncOverrides(manifests[0].data.overrides);
+
+          const bumped = {};
+          if (changedCount > 0) {
+            for (const m of manifests) {
+              const d = m.data;
+              if (d.publishConfig?.access === 'public' && d.name && d.version) {
+                const cur = parseSemver(d.version);
+                if (cur) {
+                  d.version = `${cur.major}.${cur.minor}.${cur.patch + 1}`;
+                  bumped[d.name] = d.version;
+                }
+              }
+            }
+            if (Object.keys(bumped).length > 0) {
+              for (const m of manifests) {
+                for (const sec of ['dependencies', 'devDependencies']) {
+                  for (const [pn, nv] of Object.entries(bumped)) {
+                    if (m.data[sec]?.[pn] && !/^(\*|workspace:)/.test(m.data[sec][pn])) {
+                      m.data[sec][pn] = `^${nv}`;
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          for (const m of manifests) {
+            const match = m.raw.match(/\n([ \t]+)"/);
+            const indent = match ? match[1] : '  ';
+            const nl = m.raw.endsWith('\n') ? '\n' : '';
+            const next = JSON.stringify(m.data, null, indent) + nl;
+            if (next !== m.raw) fs.writeFileSync(m.path, next, 'utf8');
+          }
+          EOF
+
+          npm update || true
+          npm install
+          npm ci --dry-run
+
+          if git diff --quiet && npm audit >/dev/null 2>&1; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run strict audit, typecheck, lint, tests & build
+        if: steps.update.outputs.changed == 'true' || inputs.force_checks == true
+        id: verify
+        run: |
+          set +e
+          FAIL_STEP=""
+          {
+            echo "=== npm audit ==="
+            npm audit
+            RC=$?
+            if [ $RC -ne 0 ] && [ -z "$FAIL_STEP" ]; then FAIL_STEP="npm audit"; fi
+
+            echo "=== npm run check ==="
+            npm run check --if-present
+            RC=$?
+            if [ $RC -ne 0 ] && [ -z "$FAIL_STEP" ]; then FAIL_STEP="npm run check"; fi
+
+            echo "=== npm run lint ==="
+            npm run lint --if-present
+            RC=$?
+            if [ $RC -ne 0 ] && [ -z "$FAIL_STEP" ]; then FAIL_STEP="npm run lint"; fi
+
+            echo "=== npm test ==="
+            npm test --if-present
+            RC=$?
+            if [ $RC -ne 0 ] && [ -z "$FAIL_STEP" ]; then FAIL_STEP="npm test"; fi
+
+            echo "=== npm run build ==="
+            npm run build --if-present
+            RC=$?
+            if [ $RC -ne 0 ] && [ -z "$FAIL_STEP" ]; then FAIL_STEP="npm run build"; fi
+          } > /tmp/hygiene-verify.log 2>&1
+
+          cat /tmp/hygiene-verify.log
+          if [ -n "$FAIL_STEP" ]; then
+            echo "failed=true" >> "$GITHUB_OUTPUT"
+            echo "failed_step=${FAIL_STEP}" >> "$GITHUB_OUTPUT"
+          else
+            echo "failed=false" >> "$GITHUB_OUTPUT"
+            echo "failed_step=none" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push branch and open or update PR (Draft on failure)
+        if: steps.update.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          git add -A ':(glob)**/package.json' 'package.json' 'package-lock.json' 2>/dev/null || git add package.json package-lock.json
+          if git diff --cached --quiet; then
+            git commit --allow-empty -m "chore(deps): escalate unresolved npm audit advisories"
+          else
+            git commit -m "chore(deps): automated non-breaking dependency updates"
+          fi
+
+          git push --force-with-lease -u origin chore/deps-hygiene
+          BASE_BRANCH="${{ github.event.repository.default_branch }}"
+          EXISTING_PR="$(gh pr list --state open --head chore/deps-hygiene --json number --jq '.[0].number // empty' 2>/dev/null)"
+
+          if [ "${{ steps.verify.outputs.failed }}" = "true" ]; then
+            TITLE="[Needs Agent] chore(deps): dependency hygiene escalation (${{ steps.verify.outputs.failed_step }})"
+            {
+              echo "### Automated Dependency Hygiene Escalation"
+              echo ""
+              echo "- **Failed Step:** \`${{ steps.verify.outputs.failed_step }}\`"
+              echo "- **Action Needed:** A breaking upgrade, cross-major CVE fix, or code/test adjustment is required."
+              echo "- **Next Step:** Check out \`chore/deps-hygiene\` locally, resolve the issue, verify all quality gates pass, and mark this PR ready for review."
+              echo ""
+              echo "<details><summary>Verification Log Tail (last 80 lines)</summary>"
+              echo ""
+              echo '```text'
+              tail -n 80 /tmp/hygiene-verify.log
+              echo '```'
+              echo "</details>"
+            } > /tmp/pr-body.md
+
+            if [ -n "$EXISTING_PR" ]; then
+              gh pr edit "$EXISTING_PR" --title "$TITLE" --body-file /tmp/pr-body.md
+              gh pr ready "$EXISTING_PR" --undo || true
+            else
+              gh pr create --draft --base "$BASE_BRANCH" --head chore/deps-hygiene --title "$TITLE" --body-file /tmp/pr-body.md || \
+                echo "::warning::Could not create Draft PR automatically (check Settings -> Actions -> Workflow permissions)."
+            fi
+            exit 1
+          else
+            TITLE="chore(deps): automated non-breaking dependency updates"
+            {
+              echo "### Automated Dependency & Security Hygiene"
+              echo ""
+              echo "- Updated dependencies to latest non-breaking versions"
+              echo "- Verified \`npm audit\` (0 vulnerabilities), \`npm ci --dry-run\`, typecheck, lint, tests, and build"
+            } > /tmp/pr-body.md
+
+            if [ -n "$EXISTING_PR" ]; then
+              gh pr edit "$EXISTING_PR" --title "$TITLE" --body-file /tmp/pr-body.md
+              gh pr ready "$EXISTING_PR" || true
+            else
+              gh pr create --base "$BASE_BRANCH" --head chore/deps-hygiene --title "$TITLE" --body-file /tmp/pr-body.md || \
+                echo "::warning::Could not create PR automatically (check Settings -> Actions -> Workflow permissions)."
+            fi
+          fi
