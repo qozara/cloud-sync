@@ -196,40 +196,36 @@ jobs:
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Run strict audit, typecheck, lint, tests & build
+      - name: Run strict audit, prepare, typecheck, lint, build & tests
         if: steps.update.outputs.changed == 'true' || inputs.force_checks == true
         id: verify
         run: |
           set +e
           FAIL_STEP=""
-          {
-            echo "=== npm audit ==="
-            npm audit
-            RC=$?
-            if [ $RC -ne 0 ] && [ -z "$FAIL_STEP" ]; then FAIL_STEP="npm audit"; fi
+          : > /tmp/hygiene-verify.log
+          rm -f /tmp/hygiene-failed-step.log
 
-            echo "=== npm run check ==="
-            npm run check --if-present
-            RC=$?
-            if [ $RC -ne 0 ] && [ -z "$FAIL_STEP" ]; then FAIL_STEP="npm run check"; fi
+          run_step() {
+            local label="$1"
+            shift
+            echo "=== ${label} ===" | tee -a /tmp/hygiene-verify.log
+            "$@" > /tmp/hygiene-step.log 2>&1
+            local rc=$?
+            cat /tmp/hygiene-step.log
+            cat /tmp/hygiene-step.log >> /tmp/hygiene-verify.log
+            if [ "$rc" -ne 0 ] && [ -z "$FAIL_STEP" ]; then
+              FAIL_STEP="$label"
+              tail -n 80 /tmp/hygiene-step.log > /tmp/hygiene-failed-step.log
+            fi
+          }
 
-            echo "=== npm run lint ==="
-            npm run lint --if-present
-            RC=$?
-            if [ $RC -ne 0 ] && [ -z "$FAIL_STEP" ]; then FAIL_STEP="npm run lint"; fi
+          run_step "npm audit" npm audit
+          run_step "npm run ci:prepare" npm run ci:prepare --if-present
+          run_step "npm run check" npm run check --if-present
+          run_step "npm run lint" npm run lint --if-present
+          run_step "npm run build" npm run build --if-present
+          run_step "npm test" npm test --if-present
 
-            echo "=== npm test ==="
-            npm test --if-present
-            RC=$?
-            if [ $RC -ne 0 ] && [ -z "$FAIL_STEP" ]; then FAIL_STEP="npm test"; fi
-
-            echo "=== npm run build ==="
-            npm run build --if-present
-            RC=$?
-            if [ $RC -ne 0 ] && [ -z "$FAIL_STEP" ]; then FAIL_STEP="npm run build"; fi
-          } > /tmp/hygiene-verify.log 2>&1
-
-          cat /tmp/hygiene-verify.log
           if [ -n "$FAIL_STEP" ]; then
             echo "failed=true" >> "$GITHUB_OUTPUT"
             echo "failed_step=${FAIL_STEP}" >> "$GITHUB_OUTPUT"
@@ -264,10 +260,14 @@ jobs:
               echo "- **Action Needed:** A breaking upgrade, cross-major CVE fix, or code/test adjustment is required."
               echo "- **Next Step:** Check out \`chore/deps-hygiene\` locally, resolve the issue, verify all quality gates pass, and mark this PR ready for review."
               echo ""
-              echo "<details><summary>Verification Log Tail (last 80 lines)</summary>"
+              echo "<details><summary>Failed Step Log Tail (last 80 lines)</summary>"
               echo ""
               echo '```text'
-              tail -n 80 /tmp/hygiene-verify.log
+              if [ -s /tmp/hygiene-failed-step.log ]; then
+                cat /tmp/hygiene-failed-step.log
+              else
+                tail -n 80 /tmp/hygiene-verify.log
+              fi
               echo '```'
               echo "</details>"
             } > /tmp/pr-body.md
