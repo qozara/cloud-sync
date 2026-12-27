@@ -463,20 +463,20 @@ export class SchemaEngine {
     this.assertMutableHealth(health, 'migrate');
     this.assertNoConcurrencyConflict(health.lastModifiedTime, options?.expectedLastModified);
 
-    let backupId = '';
-    if (options?.createBackup !== false) {
-      backupId = await this.driver.createBackup(containerId, options?.customBackupName);
-    }
-
     const clientUuid =
       typeof globalThis.crypto?.randomUUID === 'function'
         ? globalThis.crypto.randomUUID()
         : Math.random().toString(36).substring(2) + Date.now().toString(36);
 
+    let backupId = '';
     let lockAcquired = false;
     try {
       await this.driver.acquireLock(containerId, clientUuid);
       lockAcquired = true;
+
+      if (options?.createBackup !== false) {
+        backupId = await this.driver.createBackup(containerId, options?.customBackupName);
+      }
 
       const sortedMigrations = [...migrations].sort((a, b) => a.version - b.version);
       const pendingMigrations = sortedMigrations.filter((m) => m.version > health.currentVersion);
@@ -524,7 +524,7 @@ export class SchemaEngine {
 
       return { success: true, applied, backupFileId: backupId };
     } catch (migrationError) {
-      if (backupId) {
+      if (lockAcquired && backupId) {
         await this.driver.restoreBackup(backupId, containerId).catch(() => {});
       }
       throw migrationError;

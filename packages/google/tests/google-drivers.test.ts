@@ -5,6 +5,7 @@ import {
   ValidationService,
   ValidationStatus,
   GoogleDriveBlobDriver,
+  GoogleSheetsFetchClient,
   GoogleSheetsTabularDriver,
   StorageLayerCatalogAndAclDriver,
   GoogleDriveSheetsCloudSyncProvider,
@@ -543,5 +544,91 @@ describe('GoogleDriveSheetsCloudSyncProvider', () => {
 
     externalToken = null;
     expect(provider.isInitialized()).toBe(false);
+  });
+
+  it('includes remaining lock TTL when acquireLock fails and stamps passed schema identity in migrateFile', async () => {
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(100_000);
+    const client = new GoogleSheetsFetchClient({
+      accessToken: () => 'tok-1',
+      fetchImpl: vi.fn(async () =>
+        jsonResponse({
+          appProperties: {
+            migration_lock: JSON.stringify({ owner: 'other-client', acquiredAt: 40_000 }),
+          },
+        })
+      ) as unknown as typeof fetch,
+    });
+    await expect(client.acquireLock('sheet-locked', 'this-client', 180_000)).rejects.toThrow(
+      /Lock already acquired by another client \(retry in ~120s\)/
+    );
+    nowSpy.mockRestore();
+
+    const defaultSchema = {
+      version: 2,
+      identity: { appId: 'quomida', docType: 'daily_logs' },
+      tabs: [{ name: 'daily_logs', columns: [{ name: 'id', type: 'string' as const }] }],
+    };
+    const foodCatalogSchema = {
+      version: 2,
+      identity: { appId: 'quomida', docType: 'food_catalog' },
+      tabs: [{ name: 'base_ingredients', columns: [{ name: 'id', type: 'string' as const }] }],
+    };
+    const service = new ValidationService(() => 'tok-1', {
+      defaultSchema,
+      migrations: [{ version: 2, up: vi.fn(async () => {}), down: async () => {} }],
+      appPropertyPrefix: 'quomida',
+    });
+
+    vi.spyOn(service.client, 'acquireLock').mockResolvedValue(true);
+    vi.spyOn(service.client, 'releaseLock').mockResolvedValue(true);
+    vi.spyOn(service.client, 'createBackup').mockResolvedValue('backup-cat-1');
+    vi.spyOn(service.client, 'deleteFile').mockResolvedValue();
+    vi.spyOn(service.client, 'getFileMetadata').mockResolvedValue({
+      properties: { qozara_app: 'quomida', qozara_doc_type: 'food_catalog' },
+      appProperties: {},
+      modifiedTime: '2026-11-10T00:00:00.000Z',
+    });
+    vi.spyOn(service.client, 'getSpreadsheetMetadata').mockResolvedValue({
+      properties: { title: 'Quomida Food Catalog' },
+      sheets: [
+        { properties: { title: '_meta', sheetId: 98 } },
+        { properties: { title: '_migrations', sheetId: 99 } },
+        { properties: { title: 'base_ingredients', sheetId: 1 } },
+      ],
+    });
+    vi.spyOn(service.client, 'batchGet').mockResolvedValue({
+      valueRanges: [
+        {
+          values: [
+            ['key', 'value', 'updatedAt'],
+            [MANIFEST_KEYS.APP_ID, 'quomida', '2026-11-01T00:00:00Z'],
+            [MANIFEST_KEYS.DOC_TYPE, 'food_catalog', '2026-11-01T00:00:00Z'],
+          ],
+        },
+        { values: [['1', '2026-11-01T00:00:00Z']] },
+        { values: [['id']] },
+      ],
+    });
+    vi.spyOn(service.client, 'batchUpdate').mockResolvedValue({});
+    vi.spyOn(service.client, 'batchUpdateValues').mockResolvedValue({});
+    const updatePropsSpy = vi.spyOn(service.client, 'updateFileProperties').mockResolvedValue();
+
+    await service.migrateFile('sheet-catalog', foodCatalogSchema, [
+      { version: 2, up: vi.fn(async () => {}), down: async () => {} },
+    ]);
+    expect(updatePropsSpy).toHaveBeenCalledWith(
+      'sheet-catalog',
+      expect.objectContaining({
+        properties: expect.objectContaining({
+          qozara_app: 'quomida',
+          qozara_doc_type: 'food_catalog',
+        }),
+        appProperties: expect.objectContaining({
+          qozara_app: 'quomida',
+          qozara_doc_type: 'food_catalog',
+          quomida_schema_version: '2',
+        }),
+      })
+    );
   });
 });
