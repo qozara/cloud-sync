@@ -129,10 +129,16 @@ export class GoogleSheetsFetchClient {
           now - existingLock.acquiredAt < ttlMs &&
           existingLock.owner !== clientUuid
         ) {
-          throw new Error('Lock already acquired by another client');
+          const remainingSec = Math.max(1, Math.ceil((ttlMs - (now - existingLock.acquiredAt)) / 1000));
+          throw new Error(
+            `Lock already acquired by another client (retry in ~${remainingSec}s)`
+          );
         }
       } catch (err: any) {
-        if (err.message === 'Lock already acquired by another client') {
+        if (
+          typeof err?.message === 'string' &&
+          err.message.startsWith('Lock already acquired by another client')
+        ) {
           throw err;
         }
       }

@@ -119,15 +119,22 @@ export class GoogleValidationService {
             };
 
     await this.engine.initializeFile(spreadsheetId, targetSchema, extraMeta);
-    await this.updateFileMetadata(spreadsheetId, ValidationStatus.READY, targetSchema.version);
+    await this.updateFileMetadata(
+      spreadsheetId,
+      ValidationStatus.READY,
+      targetSchema.version,
+      targetSchema
+    );
   }
 
   public async updateFileMetadata(
     spreadsheetId: string,
     status: ValidationStatus,
-    schemaVersion?: number
+    schemaVersion?: number,
+    schema?: SchemaDefinition
   ): Promise<void> {
-    const version = schemaVersion ?? this.defaultSchema?.version ?? 1;
+    const activeSchema = schema ?? this.defaultSchema;
+    const version = schemaVersion ?? activeSchema?.version ?? 1;
     const prefix = this.appPropertyPrefix;
     const appProperties: Record<string, string> = {
       [`${prefix}_validation_status`]: status,
@@ -143,11 +150,11 @@ export class GoogleValidationService {
         publicProperties.quozen_type = this.defaultFileType;
       }
     }
-    if (this.defaultSchema?.identity) {
-      publicProperties.qozara_app = this.defaultSchema.identity.appId;
-      publicProperties.qozara_doc_type = this.defaultSchema.identity.docType;
-      appProperties.qozara_app = this.defaultSchema.identity.appId;
-      appProperties.qozara_doc_type = this.defaultSchema.identity.docType;
+    if (activeSchema?.identity) {
+      publicProperties.qozara_app = activeSchema.identity.appId;
+      publicProperties.qozara_doc_type = activeSchema.identity.docType;
+      appProperties.qozara_app = activeSchema.identity.appId;
+      appProperties.qozara_doc_type = activeSchema.identity.docType;
     }
 
     await this.client
@@ -188,7 +195,12 @@ export class GoogleValidationService {
     }
     this.ensureToken();
     const res = await this.engine.healForkedCopy(spreadsheetId, targetSchema, extraMeta);
-    await this.updateFileMetadata(spreadsheetId, res.status, res.currentVersion || targetSchema.version);
+    await this.updateFileMetadata(
+      spreadsheetId,
+      res.status,
+      res.currentVersion || targetSchema.version,
+      targetSchema
+    );
     return res;
   }
 
@@ -224,7 +236,7 @@ export class GoogleValidationService {
         },
         this.migrations
       );
-      await this.updateFileMetadata(spreadsheetId, ValidationStatus.READY, schema.version);
+      await this.updateFileMetadata(spreadsheetId, ValidationStatus.READY, schema.version, schema);
       return result;
     } catch (e: any) {
       if (e instanceof ConflictError || e?.name === 'ConflictError') {
@@ -279,7 +291,7 @@ export class GoogleValidationService {
           ...(lifecycleOptions || {}),
           ...(expectedMod ? { expectedLastModified: expectedMod } : {}),
         });
-        await this.updateFileMetadata(spreadsheetId, ValidationStatus.READY, schema.version);
+        await this.updateFileMetadata(spreadsheetId, ValidationStatus.READY, schema.version, schema);
         return { backupFileId: result.backupFileId };
       } catch (e: any) {
         if (e instanceof SchemaIncompatibleError || e?.name === 'SchemaIncompatibleError') {

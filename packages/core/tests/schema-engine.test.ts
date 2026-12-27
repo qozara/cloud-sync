@@ -358,4 +358,33 @@ describe('SchemaEngine (storage-agnostic)', () => {
       provider.push({ collection: 'daily_logs', documents: [{ id: '3', name: 'Snack', updatedAt: 300 }] })
     ).rejects.toBeInstanceOf(UnmanagedDocumentError);
   });
+
+  it('acquires migration lock before createBackup and skips restoreBackup when lock fails', async () => {
+    const { driver } = createMockContainerDriver({
+      containerId: 'doc-lock-test',
+      hasMetaTable: true,
+      metaEntries: {
+        [MANIFEST_KEYS.APP_ID]: 'quozen',
+        [MANIFEST_KEYS.DOC_TYPE]: 'group',
+        [MANIFEST_KEYS.SCHEMA_VERSION]: '3',
+      },
+      migrationVersions: [3],
+      tables: [
+        { name: 'Expenses', headers: ['id', 'amount'] },
+        { name: 'Settlements', headers: ['id'] },
+        { name: 'Members', headers: ['userId'] },
+      ],
+    });
+    vi.mocked(driver.acquireLock).mockRejectedValueOnce(
+      new Error('Lock already acquired by another client (retry in ~120s)')
+    );
+
+    const engine = new SchemaEngine(driver);
+    await expect(engine.migrate('doc-lock-test', quozenLikeSchema, [])).rejects.toThrow(
+      'Lock already acquired by another client'
+    );
+    expect(driver.createBackup).not.toHaveBeenCalled();
+    expect(driver.restoreBackup).not.toHaveBeenCalled();
+    expect(driver.releaseLock).not.toHaveBeenCalled();
+  });
 });
