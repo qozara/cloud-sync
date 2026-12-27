@@ -631,4 +631,130 @@ describe('GoogleDriveSheetsCloudSyncProvider', () => {
       })
     );
   });
+
+  it('ensureDocument skips mislabeled same-app spreadsheet, self-heals its Drive doc_type, and selects the real document', async () => {
+    const dailyLogsSchema: SchemaDefinition = {
+      version: 2,
+      identity: { appId: 'quomida', docType: 'daily_logs' },
+      tabs: [{ name: 'daily_logs', columns: [{ name: 'id', type: 'string' }] }],
+    };
+    const foodCatalogSchema: SchemaDefinition = {
+      version: 2,
+      identity: { appId: 'quomida', docType: 'food_catalog' },
+      tabs: [{ name: 'base_ingredients', columns: [{ name: 'id', type: 'string' }] }],
+    };
+
+    const patchedPayloads: Array<{ url: string; body: any }> = [];
+    const mockFetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('/drive/v3/files?q=')) {
+        return jsonResponse({
+          files: [
+            { id: 'sheet-food-catalog', name: 'Quomida Food Catalog' },
+            { id: 'sheet-daily-logs', name: 'Quomida Daily Logs' },
+          ],
+        });
+      }
+      if (url.includes('/drive/v3/files/sheet-food-catalog') && init?.method === 'PATCH') {
+        patchedPayloads.push({ url, body: JSON.parse(String(init.body || '{}')) });
+        return jsonResponse({});
+      }
+      if (url.includes('/drive/v3/files/sheet-food-catalog')) {
+        return jsonResponse({
+          properties: { qozara_app: 'quomida', qozara_doc_type: 'daily_logs' },
+          appProperties: { qozara_app: 'quomida', qozara_doc_type: 'daily_logs' },
+          modifiedTime: '2026-12-27T20:00:00.000Z',
+        });
+      }
+      if (url.includes('/drive/v3/files/sheet-daily-logs')) {
+        return jsonResponse({
+          properties: { qozara_app: 'quomida', qozara_doc_type: 'daily_logs' },
+          appProperties: { qozara_app: 'quomida', qozara_doc_type: 'daily_logs' },
+          modifiedTime: '2026-12-27T19:00:00.000Z',
+        });
+      }
+      if (url.includes('/spreadsheets/sheet-food-catalog?fields=')) {
+        return jsonResponse({
+          properties: { title: 'Quomida Food Catalog' },
+          sheets: [
+            { properties: { title: '_meta', sheetId: 1 } },
+            { properties: { title: 'base_ingredients', sheetId: 2 } },
+          ],
+        });
+      }
+      if (url.includes('/spreadsheets/sheet-food-catalog/values:batchGet')) {
+        return jsonResponse({
+          valueRanges: [
+            {
+              values: [
+                ['key', 'value', 'updatedAt'],
+                [MANIFEST_KEYS.APP_ID, 'quomida', '2026-12-27T20:00:00Z'],
+                [MANIFEST_KEYS.DOC_TYPE, 'food_catalog', '2026-12-27T20:00:00Z'],
+                [MANIFEST_KEYS.SCHEMA_VERSION, '2', '2026-12-27T20:00:00Z'],
+              ],
+            },
+            { values: [['id']] },
+          ],
+        });
+      }
+      if (url.includes('/spreadsheets/sheet-daily-logs?fields=')) {
+        return jsonResponse({
+          properties: { title: 'Quomida Daily Logs' },
+          sheets: [
+            { properties: { title: '_meta', sheetId: 1 } },
+            { properties: { title: 'daily_logs', sheetId: 2 } },
+          ],
+        });
+      }
+      if (url.includes('/spreadsheets/sheet-daily-logs/values:batchGet')) {
+        return jsonResponse({
+          valueRanges: [
+            {
+              values: [
+                ['key', 'value', 'updatedAt'],
+                [MANIFEST_KEYS.APP_ID, 'quomida', '2026-12-27T19:00:00Z'],
+                [MANIFEST_KEYS.DOC_TYPE, 'daily_logs', '2026-12-27T19:00:00Z'],
+                [MANIFEST_KEYS.SCHEMA_VERSION, '2', '2026-12-27T19:00:00Z'],
+              ],
+            },
+            { values: [['id']] },
+          ],
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const driver = new GoogleSheetsTabularDriver({
+      appId: 'quomida',
+      getAccessToken: () => 'tok-1',
+      httpClient: { fetch: mockFetch as unknown as typeof fetch },
+      defaultSchema: dailyLogsSchema,
+      schemasByDocType: {
+        daily_logs: dailyLogsSchema,
+        food_catalog: foodCatalogSchema,
+      },
+      docTypeResolver: (title) => ({
+        docType: title.includes('Daily Logs') ? 'daily_logs' : 'food_catalog',
+        schema: title.includes('Daily Logs') ? dailyLogsSchema : foodCatalogSchema,
+      }),
+    });
+
+    const selectedId = await driver.ensureDocument('Quomida Daily Logs', [
+      'daily_logs',
+      'weight_logs',
+    ]);
+    expect(selectedId).toBe('sheet-daily-logs');
+    expect(patchedPayloads).toHaveLength(1);
+    expect(patchedPayloads[0].body.properties).toEqual(
+      expect.objectContaining({
+        qozara_app: 'quomida',
+        qozara_doc_type: 'food_catalog',
+      })
+    );
+    expect(patchedPayloads[0].body.appProperties).toEqual(
+      expect.objectContaining({
+        qozara_app: 'quomida',
+        qozara_doc_type: 'food_catalog',
+      })
+    );
+  });
 });

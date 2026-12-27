@@ -280,6 +280,57 @@ export class GoogleSheetsTabularDriver implements TabularStorageDriver {
     const appId = this.options.appId ?? schema?.identity?.appId;
 
     let docId: string | null = null;
+    const svc = this.getValidationServiceInstance(schema);
+
+    const selectVerifiedCandidate = async (
+      candidates: Array<{ id: string; name?: string }>
+    ): Promise<string | null> => {
+      if (candidates.length === 0) {
+        return null;
+      }
+      if (!schema) {
+        return candidates[0].id;
+      }
+      if (candidates.length === 1 && (!candidates[0].name || candidates[0].name === title)) {
+        return candidates[0].id;
+      }
+      for (const candidate of candidates) {
+        try {
+          const health = await svc.checkHealth(candidate.id, schema);
+          if (health.status === ValidationStatus.FOREIGN_APP) {
+            if (
+              appId &&
+              health.detectedAppId?.toLowerCase() === appId.toLowerCase() &&
+              health.detectedDocType &&
+              health.detectedDocType.toLowerCase() !== docType.toLowerCase()
+            ) {
+              const actualSchema: SchemaDefinition =
+                this.options.schemasByDocType?.[health.detectedDocType] ?? {
+                  version: schema.version,
+                  tabs: [],
+                  identity: { appId, docType: health.detectedDocType },
+                };
+              await svc
+                .updateFileMetadata(
+                  candidate.id,
+                  ValidationStatus.READY,
+                  actualSchema.version,
+                  actualSchema
+                )
+                .catch(() => {});
+            }
+            continue;
+          }
+          if (health.status === ValidationStatus.UNMANAGED) {
+            continue;
+          }
+          return candidate.id;
+        } catch {
+          // Skip candidate if inspection fails
+        }
+      }
+      return null;
+    };
 
     // 1. Query standardized public properties (survives across clients)
     if (appId) {
@@ -292,9 +343,7 @@ export class GoogleSheetsTabularDriver implements TabularStorageDriver {
       );
       if (propRes.ok) {
         const propJson = (await propRes.json()) as any;
-        if (propJson.files && propJson.files.length > 0) {
-          docId = propJson.files[0].id;
-        }
+        docId = await selectVerifiedCandidate(propJson.files || []);
       }
     }
 
@@ -307,9 +356,7 @@ export class GoogleSheetsTabularDriver implements TabularStorageDriver {
       const searchRes = await this.client.fetch(searchUrl, { method: 'GET', headers });
       await this.handleResponseErrors(searchRes, `searching spreadsheet metadata "${docType}"`);
       const searchJson = (await searchRes.json()) as any;
-      if (searchJson.files && searchJson.files.length > 0) {
-        docId = searchJson.files[0].id;
-      }
+      docId = await selectVerifiedCandidate(searchJson.files || []);
     }
 
     // 3. Safe title fallback: verify _meta / legacy provenance BEFORE touching any candidate file
@@ -322,7 +369,6 @@ export class GoogleSheetsTabularDriver implements TabularStorageDriver {
       if (titleRes.ok) {
         const titleJson = (await titleRes.json()) as any;
         const candidates: Array<{ id: string; name?: string }> = titleJson.files || [];
-        const svc = this.getValidationServiceInstance(schema);
         for (const candidate of candidates) {
           try {
             const health = schema
@@ -337,7 +383,12 @@ export class GoogleSheetsTabularDriver implements TabularStorageDriver {
             }
             docId = candidate.id;
             await svc
-              .updateFileMetadata(docId, health.status, health.currentVersion || schema?.version)
+              .updateFileMetadata(
+                docId,
+                health.status,
+                health.currentVersion || schema?.version,
+                schema
+              )
               .catch(() => {});
             break;
           } catch {
@@ -380,10 +431,6 @@ export class GoogleSheetsTabularDriver implements TabularStorageDriver {
 
     if (schema) {
       this.documentSchemas.set(createdDocId, schema);
-    }
-
-    const svc = this.getValidationServiceInstance(schema);
-    if (schema) {
       await svc.initializeFile(createdDocId, schema);
     } else {
       await svc.initializeFile(createdDocId, 1);
